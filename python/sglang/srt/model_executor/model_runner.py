@@ -461,6 +461,7 @@ class ModelRunner:
         self._elastic_pending_graph_recapture = False
         # Set by the scheduler, which owns the retiree's terminal park.
         self.elastic_park_hook: Optional[Callable[[], None]] = None
+        self.live_scale = None
         self.init_new_workspace = False
         self.draft_model_idx = draft_model_idx
         # HiSparse owns target KV only. Draft KV keeps its logical GPU page
@@ -555,9 +556,9 @@ class ModelRunner:
         self.initialize()
         self.check_quantized_moe_compatibility()
 
-        # Before the joiner hook, which fetches weights through the weight updater.
+        # Joiner admission fetches weights through the initialized updater.
         self.init_weight_updater()
-        self._initialize_elastic_ep_joiner()
+        self._initialize_elastic_ep_serving()
 
         if self.is_multimodal:
             sanity_check_mm_pad_shift_value(self.model_config.vocab_size)
@@ -593,6 +594,21 @@ class ModelRunner:
             offset = parallel.ep_join_rank_offset
             register_recover_cohort(offset, offset + parallel.tp_size, parallel.tp_size)
 
+    def _initialize_elastic_ep_serving(self) -> None:
+        from sglang.srt.elastic_ep.live_scale import (
+            LiveScaleCoordinator,
+            live_scale_mode,
+        )
+
+        if live_scale_mode():
+            if get_exec().moe.ep_join_mode == "recover":
+                # Admit recovery synchronously before enabling live DP control.
+                self._initialize_elastic_ep_joiner()
+            self.live_scale = LiveScaleCoordinator(self)
+            self.live_scale.initialize()
+        else:
+            self._initialize_elastic_ep_joiner()
+
     def _initialize_elastic_ep_joiner(self) -> None:
         # Offset-0 recovery rejoins later; a second rendezvous here goes unanswered.
         if (
@@ -605,10 +621,12 @@ class ModelRunner:
         offset = parallel.ep_join_rank_offset
         width = offset + parallel.tp_size
         # Ahead of the announce below, which is what lets survivors write our inbox.
-        clear_expert_map_inbox(parallel.tp_rank + offset)
+        if self.live_scale is None:
+            clear_expert_map_inbox(parallel.tp_rank + offset)
         # Before the announce, so every epoch minted for this grow sits above our floor;
         # seeding later lets this rank adopt a stale epoch and cross a barrier alone.
-        seed_barrier_epochs()
+        if self.live_scale is None:
+            seed_barrier_epochs()
         if is_scale:
             dist.barrier(group=parallel.tp_group.cpu_group)
             if parallel.tp_rank == 0:
@@ -633,7 +651,9 @@ class ModelRunner:
                 ep_rank=global_ep_rank,
             )
         )
-        self._reinit_expert_distribution_recorder()
+        self._reinit_expert_distribution_recorder(
+            keep_gatherers=self.live_scale is not None and self.live_scale.reuse_graphs,
+        )
 
         from sglang.srt.layers.dp_attention import enable_joiner_all_gather
 
@@ -660,7 +680,10 @@ class ModelRunner:
         return (
             get_exec().moe.is_ep_offset_joiner
             and not self.is_draft_worker
-            and self._elastic_cuda_graph_enabled()
+            and (
+                self._elastic_cuda_graph_enabled()
+                or (get_exec().moe.is_ep_scale_joiner and self.live_scale is not None)
+            )
         )
 
     def _finish_joiner_ready(self, width: int) -> None:
@@ -1332,15 +1355,20 @@ class ModelRunner:
         #     )
 
         #     warmup_all_flashinfer_megamoe_layers(self.model)
-        is_scale_joiner = (
+        is_offset_joiner = (
             get_exec().moe.is_ep_offset_joiner and not self.is_draft_worker
         )
-        defer_decode_capture = (
-            is_scale_joiner
+        live_joiner = (
+            get_exec().moe.is_ep_scale_joiner
+            and not self.is_draft_worker
+            and self.live_scale is not None
+        )
+        defer_decode_capture = live_joiner or (
+            is_offset_joiner
             and capture_decode_cuda_graph
             and self._elastic_cuda_graph_enabled()
         )
-        if is_scale_joiner:
+        if is_offset_joiner:
             self._validate_elastic_cuda_graph_recapture()
         capture = capture_cuda_graphs(
             model_runner=self,
@@ -1361,6 +1389,8 @@ class ModelRunner:
         self.graph_memory_usage = capture.memory_usage
         self.graph_time_usage = capture.time_usage
 
+        if live_joiner:
+            return
         # Must match the joiner init's predicate exactly: a second post waits forever.
         if self._joiner_ready_is_deferred():
             if defer_decode_capture:
@@ -2093,7 +2123,11 @@ class ModelRunner:
             get_exec().moe.elastic_ep_backend is not None
             and not self._elastic_cuda_graph_enabled()
         ):
-            self.maybe_join_ep_ranks()
+            if (
+                self.live_scale is None
+                or ElasticEPStateManager.get_pending_ep_size() is None
+            ):
+                self.maybe_join_ep_ranks()
 
         return output
 
@@ -2423,9 +2457,14 @@ class ModelRunner:
         )
 
     def _apply_dp_size(self, physical_ep_size: int, physical_ep_rank: int) -> int:
-        return update_dp_attention_for_elastic_ep(
+        dp_size = update_dp_attention_for_elastic_ep(
             physical_ep_size=physical_ep_size, physical_ep_rank=physical_ep_rank
         )
+        if self.live_scale is not None and self.live_scale.reuse_graphs:
+            self.eager_runner.num_dp_ranks = get_parallel().num_dp_ranks
+            if self.decode_cuda_graph_runner is not None:
+                self.decode_cuda_graph_runner.num_dp_ranks = get_parallel().num_dp_ranks
+        return dp_size
 
     def _report_elastic_scale_failure(self, error: str, effective_size: int) -> None:
         # Global rank 0 only (ex-joiners also have tp_rank==0).
@@ -2484,7 +2523,12 @@ class ModelRunner:
         )
 
         ElasticEPStateManager.on_scale(effective_size, target_size)
-        self._reinit_expert_distribution_recorder()
+        reuse_graphs = (
+            self.live_scale is not None
+            and self.live_scale.reuse_graphs
+            and not is_recover
+        )
+        self._reinit_expert_distribution_recorder(keep_gatherers=reuse_graphs)
 
         if self.eplb_manager is not None:
             self.eplb_manager.disable_rebalance(
@@ -2500,6 +2544,17 @@ class ModelRunner:
             # Single-writer store: rank 0 publishes the seed the joiner waits on.
             sync_random_seed_via_store(is_source=True)
 
+        if reuse_graphs:
+            self.live_scale.finish_reused_graphs(target_size, effective_size)
+            return
+        if (
+            self.live_scale is not None
+            and not is_recover
+            and self.live_scale.mode == "split"
+            and self._elastic_cuda_graph_enabled()
+        ):
+            self.live_scale.activate(target_size, effective_size)
+            return
         recapture_cuda_graph = self._elastic_cuda_graph_enabled()
         if recapture_cuda_graph:
             self._recapture_elastic_cuda_graphs()
@@ -2508,6 +2563,9 @@ class ModelRunner:
         ElasticEPStateManager.commit_scale()
         self._elastic_scale_ready_barrier(target_size=target_size, log_tag="PRIMARY")
         self._rearm_eplb_after_elastic_scale()
+
+        if self.live_scale is not None:
+            self.live_scale.complete_preparation()
 
         # A survivor drops the announce, not the joiner: a joiner that dies mid-join
         # would leave the next grow onto these slots planned off a stale width.
@@ -2670,8 +2728,11 @@ class ModelRunner:
         if pending_size < effective_size:
             return
 
+        # Live ranks use the gathered deadline vote; a local recheck could
+        # abort one rank while its peers enter the preparation collective.
         if (
-            state.pending_since is not None
+            self.live_scale is None
+            and state.pending_since is not None
             and time.monotonic() - state.pending_since
             > self.server_args.elastic_ep_scale_timeout
         ):
@@ -2730,6 +2791,10 @@ class ModelRunner:
         if not ranks_to_join:
             return
 
+        if self.live_scale is not None and not pending_recover:
+            if not self.live_scale.prepare(effective_size, pending_size):
+                return
+            self.live_scale.event("activation_start", target=pending_size)
         current_platform.synchronize()
         ElasticEPStateManager.mark_joining()
         admit = try_recover_ranks if pending_recover else try_admit_scale_ranks
@@ -2750,6 +2815,16 @@ class ModelRunner:
             logger.exception(
                 "[Elastic EP] rank=%d %s", self._elastic_global_rank(), error
             )
+            if (
+                self.live_scale is not None
+                and self.live_scale.reuse_graphs
+                and not pending_recover
+            ):
+                # Admission may already have changed routing and NIXL masks.
+                # Replaying retained graphs after a partial rollback is unsafe.
+                raise RuntimeError(
+                    "Live graph reuse activation failed; restart required"
+                ) from exc
             self._fail_scale(error, effective_size)
 
     def _maybe_rebalance_after_rank_fault(
