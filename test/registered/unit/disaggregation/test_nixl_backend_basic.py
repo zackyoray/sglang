@@ -1047,6 +1047,39 @@ class TestNixlStaging(CustomTestCase):
         mgr.server_args = SimpleNamespace(chunked_prefill_size=4)
         return mgr
 
+    def test_staged_pp_layer_offsets(self):
+        import torch
+
+        mgr = self._make_manager()
+        mgr.pp_size, mgr.kv_args.engine_rank = 2, 0
+        mgr.kv_args.total_kv_head_num = 8
+        buffers = [torch.empty(4, 4, 2) for _ in range(4)]
+        mgr.set_kv_buffer_tensors(buffers[:2], buffers[2:], 2, [2, 3] * 2)
+        mgr._staging_keys = {0x1000: NixlBufferKey(BufferKind.STAGING, 0)}
+        mgr.decode_kv_args_table = {"peer": SimpleNamespace(staging_base_ptr=0x100000)}
+        mgr._transfer_copies = MagicMock(return_value=[NixlHandle(xfer="handle")])
+        buffer = SimpleNamespace(get_ptr=lambda: 0x1000, fits=lambda size: True)
+        with patch(
+            "sglang.srt.disaggregation.common.staging_buffer.gather_all_layers_to_staging"
+        ) as gather:
+            mgr.send_kvcache_staged(
+                "peer",
+                np.array([1], dtype=np.int32),
+                128,
+                256,
+                1,
+                4,
+                0,
+                staging_buffer=buffer,
+                dst_slot_layer_ids=list(range(4)) * 2,
+            )
+        # Stage 1's K2, K3, V2, V3 occupy decode slots 2, 3, 6, 7.
+        copy = mgr._transfer_copies.call_args.args[1][0]
+        np.testing.assert_array_equal(
+            copy.ranges, [[0, 192, 32], [32, 224, 32], [64, 320, 32], [96, 352, 32]]
+        )
+        self.assertEqual(gather.call_args.args[4:6], (2, 2))
+
     def test_send_aux_uses_destination_row_stride(self):
         context = get_context().override_server_args(
             disaggregation_enable_kv_checksum=False
